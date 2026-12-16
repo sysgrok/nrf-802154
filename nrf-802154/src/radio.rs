@@ -1,4 +1,3 @@
-use core::cell::RefCell;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 
@@ -1077,7 +1076,6 @@ impl<'d> Radio<'d> {
         // so a lingering `Transmitting` from the last TX must be cleared here — the
         // single-buffer implementation relied on this same clearing.
         let pending = STATE.lock(|state| {
-            let mut state = state.borrow_mut();
             state.status = RadioStatus::Idle;
             state.rx_queue.dequeue_into(buf)
         });
@@ -1103,7 +1101,7 @@ impl<'d> Radio<'d> {
     /// `receive()` too slowly (e.g. the radio task is starved by other work) and
     /// the queue depth should be increased.
     pub fn rx_dropped(&self) -> u32 {
-        STATE.lock(|state| state.borrow().rx_queue.dropped)
+        STATE.lock(|state| state.rx_queue.dropped)
     }
 
     /// Transmit one radio packet
@@ -1460,7 +1458,7 @@ impl<'d> Radio<'d> {
     /// frame back in its buffer either way. `None` if the driver never took the
     /// frame (a refused timed transmission, say).
     pub fn last_tx_frame_props(&self) -> Option<FrameProps> {
-        STATE.lock(|state| state.borrow().tx_props)
+        STATE.lock(|state| state.tx_props)
     }
 
     /// Set how many backoffs CSMA-CA ([`transmit_csma_ca`](Self::transmit_csma_ca))
@@ -1622,9 +1620,9 @@ impl Drop for TxClaim {
 ///
 /// It is a lock-free atomic rather than a `RadioState` field because the
 /// completion callbacks may run in a context above the level the
-/// `CriticalSectionRawMutex` masks: touching the `RefCell`-protected
-/// `RadioState` there would race with a `STATE.lock()` held by the executor and
-/// panic with "already borrowed". It is nonetheless only ever *set* from inside
+/// `CriticalSectionRawMutex` masks: touching `RadioState` there would race with
+/// a `STATE.lock()` held by the executor and panic with "locked reentrantly".
+/// It is nonetheless only ever *set* from inside
 /// a `STATE.lock()`, so the claim and the buffer fill are one atomic step.
 static TX_BUSY: AtomicBool = AtomicBool::new(false);
 
@@ -1669,18 +1667,15 @@ pub fn rx_stats() -> RadioDebug {
         0
     };
 
-    STATE.lock(|state| {
-        let state = state.borrow();
-        RadioDebug {
-            received: state.rx_queue.received,
-            dropped: state.rx_queue.dropped,
-            queue_len: state.rx_queue.len,
-            status,
-            rx_enter: DBG_RX_ENTER.load(Ordering::Relaxed),
-            tx_enter: DBG_TX_ENTER.load(Ordering::Relaxed),
-            tx_sched: DBG_TX_SCHED.load(Ordering::Relaxed),
-            tx_done: DBG_TX_DONE.load(Ordering::Relaxed),
-        }
+    STATE.lock(|state| RadioDebug {
+        received: state.rx_queue.received,
+        dropped: state.rx_queue.dropped,
+        queue_len: state.rx_queue.len,
+        status,
+        rx_enter: DBG_RX_ENTER.load(Ordering::Relaxed),
+        tx_enter: DBG_TX_ENTER.load(Ordering::Relaxed),
+        tx_sched: DBG_TX_SCHED.load(Ordering::Relaxed),
+        tx_done: DBG_TX_DONE.load(Ordering::Relaxed),
     })
 }
 
@@ -1710,7 +1705,6 @@ fn reset_driver() {
 
     TX_BUSY.store(false, Ordering::SeqCst);
     STATE.lock(|state| {
-        let mut state = state.borrow_mut();
         state.status = RadioStatus::Idle;
         state.tx_result = None;
         state.rx_queue.clear();
@@ -1875,7 +1869,7 @@ impl RadioState {
         F: FnMut(&mut RadioState) -> Option<R>,
     {
         loop {
-            if let Some(result) = STATE.lock(|state| f(&mut state.borrow_mut())) {
+            if let Some(result) = STATE.lock(&mut f) {
                 break result;
             }
 
@@ -1888,16 +1882,15 @@ impl RadioState {
         F: FnOnce(&mut RadioState) -> R,
     {
         STATE.lock(|state| {
-            let mut state = state.borrow_mut();
-            f(&mut state);
+            f(state);
 
             STATE_SIGNAL.signal(());
         });
     }
 }
 
-static STATE: blocking_mutex::Mutex<CriticalSectionRawMutex, RefCell<RadioState>> =
-    blocking_mutex::Mutex::new(RefCell::new(RadioState::new()));
+static STATE: blocking_mutex::Mutex<CriticalSectionRawMutex, RadioState> =
+    blocking_mutex::Mutex::new(RadioState::new());
 
 static STATE_SIGNAL: Signal<CriticalSectionRawMutex, ()> = Signal::new();
 
@@ -1932,9 +1925,9 @@ unsafe extern "C" fn nrf_802154_tx_ack_started(p_data: *const u8) {
     // deferred to the maskable EGU/SWI priority via
     // `NRF_802154_NOTIFICATION_IMPL=1` in the sys build), this is a *direct*
     // core callout from the high-priority radio IRQ, which the
-    // `CriticalSectionRawMutex` does not mask. It MUST NOT touch the
-    // `RefCell`-protected `RadioState` - doing so races with a `STATE.lock()`
-    // held by the executor and panics with "already borrowed". Hence the
+    // `CriticalSectionRawMutex` does not mask. It MUST NOT touch `RadioState` -
+    // doing so races with a `STATE.lock()` held by the executor and panics with
+    // "locked reentrantly". Hence the
     // atomics: the ACK's security material is picked up by the received-frame
     // notification for the frame this ACK answers, which the driver issues
     // once the ACK is out.

@@ -310,8 +310,8 @@ fn build(target: &Target) {
     // `critical-section` masks — instead of directly from the zero-latency
     // radio IRQ, which MPSL requires to stay unmasked even inside critical
     // sections. Direct delivery (IMPL=0) makes every notification callback
-    // race the executor's `Mutex<RefCell<RadioState>>` borrows ("RefCell
-    // already borrowed" panics under RX load). The SWI handler registers via
+    // race the executor's lock of the `RadioState` mutex ("locked
+    // reentrantly" panics under RX load). The SWI handler registers via
     // `nrf_802154_irq_init` (INTERNAL_SWI_IRQ_HANDLING=0), so it is dispatched
     // by the `nrf-802154` crate's `Egu0InterruptHandler` on the EGU line
     // shared with MPSL's low-priority handler. Note that
